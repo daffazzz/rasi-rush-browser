@@ -1,0 +1,10 @@
+<!DOCTYPE html><meta charset=utf-8><title>MSE</title><body style="margin:0;background:#222;color:#fff"><video id=v width=640 height=360 muted controls></video><pre id=p></pre><script>
+const v=document.getElementById('v'),L=(...a)=>{console.log(...a)};
+const vt='video/mp4; codecs="avc1.4d401e"',at='audio/mp4; codecs="mp4a.40.2"';
+L('dukung',MediaSource.isTypeSupported(vt),MediaSource.isTypeSupported(at),'vp9',MediaSource.isTypeSupported('video/webm; codecs="vp9"'));
+for(const e of ['loadedmetadata','canplay','playing','waiting','stalled','error','ended','seeked'])v.addEventListener(e,()=>L('ev',e,v.currentTime.toFixed(2),v.error&&v.error.message));
+const ms=new MediaSource();v.src=URL.createObjectURL(ms);
+ms.addEventListener('sourceopen',async()=>{const sb=[[vt,'v.mp4'],[at,'a.mp4']].map(([t,u])=>[ms.addSourceBuffer(t),u]);
+ await Promise.all(sb.map(async([b,u])=>{const d=new Uint8Array(await(await fetch(u)).arrayBuffer());const Z=65536;for(let i=0;i<d.length;i+=Z){b.appendBuffer(d.subarray(i,i+Z));await new Promise(r=>b.addEventListener('updateend',r,{once:true}))}}));
+ ms.endOfStream();L('selesai mengisi, durasi',v.duration,'buffer',v.buffered.length&&v.buffered.end(0));v.play().then(()=>L('main'),e=>L('GAGAL main',e+''))});
+</script>

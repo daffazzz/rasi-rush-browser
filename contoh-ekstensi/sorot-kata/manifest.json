@@ -1,0 +1,45 @@
+{
+  "manifest_version": 3,
+  "name": "Sorot Kata",
+  "version": "1.0",
+  "description": "Menyorot kata pilihan Anda di setiap halaman dan menampilkan jumlahnya di ikon.",
+  "permissions": [
+    "storage",
+    "tabs",
+    "contextMenus",
+    "declarativeNetRequest"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "latar.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Sorot Kata"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "konten.js"
+      ],
+      "css": [
+        "konten.css"
+      ],
+      "run_at": "document_end"
+    }
+  ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "blokir",
+        "enabled": true,
+        "path": "aturan.json"
+      }
+    ]
+  }
+}

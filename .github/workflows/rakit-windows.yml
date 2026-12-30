@@ -1,0 +1,194 @@
+name: Rakit Rasi untuk Windows
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+# Izin menulis dipakai untuk menaruh Rasi-Setup.exe di halaman Releases.
+permissions:
+  contents: write
+
+concurrency:
+  group: rakit-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  VERSI: 0.2.${{ github.run_number }}
+  CARGO_TARGET_DIR: C:\t
+  RUSTUP_TOOLCHAIN: "1.100.1"
+  RUSTUP_WINDOWS_PATH_ADD_BIN: 1
+  RUST_BACKTRACE: 1
+  SHELL: /bin/bash
+  PYTHONUTF8: 1
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  rakit:
+    runs-on: windows-2022
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Ambil mesin Servo
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $commit = (Get-Content servo\COMMIT -Raw).Trim()
+          New-Item -ItemType Directory C:\s | Out-Null
+          Set-Location C:\s
+          git init -q
+          git config core.longpaths true
+          git config core.autocrlf false
+          git remote add origin https://github.com/servo/servo
+          git sparse-checkout set --no-cone '/*' '!/tests/wpt/*' '/tests/wpt/tests/tools/'
+          git fetch -q --depth 1 --filter=blob:none origin $commit
+          git checkout -q FETCH_HEAD
+
+      - name: Pasang tambalan Rasi
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          Set-Location C:\s
+          Get-ChildItem "$env:GITHUB_WORKSPACE\servo\tambalan\*.patch" | Sort-Object Name | ForEach-Object {
+            Write-Host $_.Name
+            git apply $_.FullName
+          }
+          Copy-Item "$env:GITHUB_WORKSPACE\servo\Cargo.lock" Cargo.lock -Force
+          # Tanggal berkas disamakan supaya hasil rakitan sebelumnya bisa dipakai lagi.
+          $tanggal = [datetime]'2026-01-01'
+          Get-ChildItem -Recurse -File -Force | Where-Object { $_.FullName -notlike 'C:\s\.git\*' } | ForEach-Object { $_.LastWriteTime = $tanggal }
+          New-Item -ItemType Directory ports\rasi | Out-Null
+          Copy-Item "$env:GITHUB_WORKSPACE\src", "$env:GITHUB_WORKSPACE\assets" ports\rasi -Recurse
+          Copy-Item "$env:GITHUB_WORKSPACE\Cargo.toml", "$env:GITHUB_WORKSPACE\build.rs" ports\rasi
+
+      - name: Siapkan Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - uses: astral-sh/setup-uv@v8.1.0
+        with:
+          version: "0.11.16"
+          enable-cache: false
+      - name: Siapkan LLVM
+        uses: KyleMayes/install-llvm-action@v2
+        with:
+          version: "20.1"
+          directory: ${{ runner.temp }}/llvm
+      - name: Siapkan Rust
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          "LIBCLANG_PATH=$(Join-Path $env:LLVM_PATH 'bin')" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
+          rustc --version
+
+      - name: Ambil hasil rakitan sebelumnya
+        uses: actions/cache/restore@v5
+        with:
+          path: C:\t\release
+          key: rasi-${{ hashFiles('servo/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: rasi-${{ hashFiles('servo/**') }}-
+
+      - name: Unduh pustaka
+        working-directory: C:\s
+        run: |
+          .\mach fetch
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\mach bootstrap-gstreamer
+          exit $LASTEXITCODE
+
+      - name: Rakit
+        id: rakit
+        timeout-minutes: 310
+        working-directory: C:\s
+        run: |
+          # mach menaruh pustaka pendamping di sebelah servoshell.exe, jadi berkas kosong ini hanya penunjuk tempat.
+          New-Item -ItemType Directory C:\t\release -Force | Out-Null
+          New-Item -ItemType File C:\t\release\servoshell.exe -Force | Out-Null
+          .\mach build --release --locked --manifest-path ports\rasi\Cargo.toml
+          exit $LASTEXITCODE
+
+      - name: Simpan hasil rakitan untuk perakitan berikutnya
+        if: ${{ always() && steps.rakit.outcome != 'skipped' }}
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: C:\t\release
+          key: rasi-${{ hashFiles('servo/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Kemas
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $k = "$env:GITHUB_WORKSPACE\hasil\Rasi"
+          New-Item -ItemType Directory $k -Force | Out-Null
+          Copy-Item C:\t\release\rasi.exe "$k\Rasi.exe"
+          Copy-Item C:\t\release\*.dll $k
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\*.dll" | Copy-Item -Destination $k -Force
+          Copy-Item README.md, LICENSE $k
+          Copy-Item contoh-ekstensi $k -Recurse
+          foreach ($n in 'libEGL.dll', 'libGLESv2.dll', 'gstreamer-1.0-0.dll', 'gstlibav.dll', 'gstisomp4.dll', 'gstwasapi.dll', 'vcruntime140_1.dll') {
+            if (-not (Test-Path "$k\$n")) { throw "Pustaka $n tidak ikut terkemas" }
+          }
+          "{0} berkas, {1:N0} MB" -f (Get-ChildItem $k -Recurse -File).Count, ((Get-ChildItem $k -Recurse -File | Measure-Object Length -Sum).Sum / 1MB)
+
+      - name: Buat pemasang
+        run: |
+          $nsis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (-not (Test-Path $nsis)) { choco install nsis -y --no-progress }
+          & $nsis /V2 "/DVERSI=$env:VERSI" "/DISI=$env:GITHUB_WORKSPACE\hasil\Rasi" "/DIKON=$env:GITHUB_WORKSPACE\assets\rasi.ico" "/DKELUAR=$env:GITHUB_WORKSPACE\Rasi-Setup.exe" pemasang\rasi.nsi
+          exit $LASTEXITCODE
+
+      - name: Unggah pemasang
+        uses: actions/upload-artifact@v7
+        with:
+          name: Rasi-Setup
+          path: Rasi-Setup.exe
+          if-no-files-found: error
+
+      - name: Unggah versi tanpa pemasang
+        uses: actions/upload-artifact@v7
+        with:
+          name: Rasi-tanpa-pemasang
+          path: hasil
+          if-no-files-found: error
+
+      - name: Terbitkan di halaman Releases
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$env:VERSI" Rasi-Setup.exe --target $env:GITHUB_SHA --title "Rasi $env:VERSI" --notes "Unduh Rasi-Setup.exe, lalu jalankan."
+          exit $LASTEXITCODE
+
+      # Dijalankan sesudah unggahan, jadi kegagalan di sini tidak menghalangi unduhan.
+      - name: Uji jalan
+        timeout-minutes: 10
+        continue-on-error: true
+        run: |
+          $h = "$env:GITHUB_WORKSPACE\uji-hasil"; New-Item -ItemType Directory $h -Force | Out-Null
+          $exe = "$env:GITHUB_WORKSPACE\hasil\Rasi\Rasi.exe"
+          $srv = Start-Process python -ArgumentList '-m', 'http.server', '8123', '--bind', '127.0.0.1', '--directory', "$env:GITHUB_WORKSPACE\uji" -PassThru -WindowStyle Hidden
+          Start-Sleep 2
+          # Tanpa spasi dan tanda kutip ganda, karena Start-Process tidak mengutip argumennya.
+          $status = "[...document.querySelectorAll('video')].map(v=>[v.currentTime,v.paused,v.readyState,v.videoWidth].join())+''"
+          function Uji($nama, $alamat, $ms) {
+            $a = @('--profil', "$h\profil-$nama", $alamat, '--tunggu', $ms, '--js', $status, '--tunggu', '3000', '--js', $status, '--tunggu', '1000', '--potret', "$h\$nama.png")
+            $p = Start-Process $exe -ArgumentList $a -PassThru -RedirectStandardOutput "$h\$nama.txt" -RedirectStandardError "$h\$nama-galat.txt"
+            if (-not $p.WaitForExit([int]$ms + 90000)) { $p.Kill(); 'Tidak selesai tepat waktu' | Out-File "$h\$nama.txt" -Append }
+            Write-Host "== $nama"; Get-Content "$h\$nama.txt"; Get-Content "$h\$nama-galat.txt" -Tail 20
+          }
+          Uji 'video' 'http://127.0.0.1:8123/mse.html' 8000
+          Uji 'youtube' 'https://www.youtube.com/watch?v=aqz-KE-bpKQ' 40000
+          Copy-Item "$h\profil-*\galat.log" $h -ErrorAction SilentlyContinue
+          Remove-Item "$h\profil-*" -Recurse -Force -ErrorAction SilentlyContinue
+          $srv.Kill()
+      - name: Unggah hasil uji
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: Hasil-uji
+          path: uji-hasil
+          if-no-files-found: ignore

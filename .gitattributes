@@ -1,0 +1,6 @@
+* -text
+*.patch -text
+*.png binary
+*.ico binary
+*.ttf binary
+*.mp4 binary

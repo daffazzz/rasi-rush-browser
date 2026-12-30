@@ -1,0 +1,401 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 1edfa07934..1d3a6283aa 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -7,6 +7,7 @@ members = [
+     "components/vedro/sql",
+     "components/xpath",
+     "ffi/capi",
++    "ports/rasi",
+     "ports/servoshell",
+     "tests/capi",
+     "tests/unit/*",
+diff --git a/components/default-resources/resources/badcert.html b/components/default-resources/resources/badcert.html
+index 4933f5af0c..d901981c81 100644
+--- a/components/default-resources/resources/badcert.html
++++ b/components/default-resources/resources/badcert.html
+@@ -1,12 +1,19 @@
+-<html>
++<!DOCTYPE html>
++<html lang="id">
+ <head>
+-<title>Certificate error</title>
++<meta charset="utf-8">
++<title>Koneksi tidak aman</title>
++<style>body{margin:0;font:15px/1.6 system-ui,sans-serif;color:#1d2b2a;background:#f6f8f7}main{max-width:620px;margin:16vh auto 0;padding:0 28px}h1{font-size:26px;font-weight:600;margin:0 0 12px}.d{color:#5c6d6a;font-size:13.5px}button{font:inherit;font-size:14px;background:#0f7d75;color:#fff;border:0;border-radius:6px;padding:9px 18px;cursor:pointer}button.s{background:#e3ebe9;color:#1d2b2a}</style>
+ </head>
+ <body>
+-  <p>${reason}</p>
+-  <button id="leave" onclick="history.back()">Go back (recommended)</button>
+-  <button id="allow">Allow certificate temporarily</button>
+-  <div style="word-break: break-all; font-family: monospace" id="bytes">${bytes}</div>
++<main>
++  <h1>Koneksi tidak aman</h1>
++  <p>Sertifikat situs ini tidak bisa diverifikasi. Orang lain mungkin sedang menyadap koneksi Anda. Jangan masukkan kata sandi atau data pribadi.</p>
++  <p class="d">${reason}</p>
++  <button id="leave" onclick="history.back()">Kembali (disarankan)</button>
++  <button id="allow" class="s">Tetap buka untuk sementara</button>
++  <div style="display: none" id="bytes">${bytes}</div>
++</main>
+   <script>
+     let bytes = document.getElementById('bytes').textContent;
+     let button = document.getElementById('allow');
+diff --git a/components/default-resources/resources/neterror.html b/components/default-resources/resources/neterror.html
+index 8af6cbb2d0..590f1fe83b 100644
+--- a/components/default-resources/resources/neterror.html
++++ b/components/default-resources/resources/neterror.html
+@@ -1,8 +1,16 @@
+-<html>
++<!DOCTYPE html>
++<html lang="id">
+ <head>
+-  <title>Error loading page</title>
++  <meta charset="utf-8">
++  <title>Halaman tidak bisa dibuka</title>
++  <style>body{margin:0;font:15px/1.6 system-ui,sans-serif;color:#1d2b2a;background:#f6f8f7}main{max-width:620px;margin:16vh auto 0;padding:0 28px}h1{font-size:26px;font-weight:600;margin:0 0 12px}.d{color:#5c6d6a;font-size:13.5px}button{font:inherit;font-size:14px;background:#0f7d75;color:#fff;border:0;border-radius:6px;padding:9px 18px;cursor:pointer}button.s{background:#e3ebe9;color:#1d2b2a}</style>
+ </head>
+ <body>
+-  <p>Could not load the requested page: ${reason}</p>
++  <main>
++    <h1>Halaman tidak bisa dibuka</h1>
++    <p>Periksa ejaan alamatnya dan koneksi internet Anda, lalu coba lagi.</p>
++    <p class="d">${reason}</p>
++    <p><button onclick="location.reload()">Coba lagi</button></p>
++  </main>
+ </body>
+ </html>
+diff --git a/components/net/fetch/methods.rs b/components/net/fetch/methods.rs
+index 69c82946c2..cbbb3bd3a2 100644
+--- a/components/net/fetch/methods.rs
++++ b/components/net/fetch/methods.rs
+@@ -421,6 +421,36 @@ fn should_response_be_blocked_by_csp(
+         .unwrap_or((csp::CheckResult::Allowed, Vec::new()))
+ }
+ 
++/// Rasi: the file name to download (possibly empty) when `response` is a file that should be saved
++/// instead of being shown as a page.
++fn download_name(response: &Response) -> Option<String> {
++    if !response.status.is_success() || response.is_network_error() {
++        return None;
++    }
++    let header = |name| {
++        response
++            .headers
++            .get(name)
++            .map(|value: &http::HeaderValue| String::from_utf8_lossy(value.as_bytes()).into_owned())
++            .unwrap_or_default()
++    };
++    let disposition = header(http::header::CONTENT_DISPOSITION);
++    let mime = header(http::header::CONTENT_TYPE).to_ascii_lowercase();
++    let mime = mime.split(';').next().unwrap_or_default().trim();
++    let attachment = disposition
++        .trim_start()
++        .to_ascii_lowercase()
++        .starts_with("attachment");
++    let file = mime.strip_prefix("application/").is_some_and(|kind| {
++        !kind.ends_with("+xml") &&
++            !kind.ends_with("json") &&
++            !kind.ends_with("javascript") &&
++            !kind.ends_with("ecmascript") &&
++            kind != "xml"
++    });
++    (attachment || file).then_some(disposition)
++}
++
+ /// [Main fetch](https://fetch.spec.whatwg.org/#concept-main-fetch)
+ pub async fn main_fetch(
+     fetch_params: &mut FetchParams,
+@@ -585,7 +615,8 @@ pub async fn main_fetch(
+         // of running the steps corresponding to the first matching statement:
+         None => {
+             let same_origin = if let Origin::Origin(ref origin) = request.origin {
+-                *origin == request.current_url_with_blob_claim().origin()
++                *origin == request.current_url_with_blob_claim().origin() ||
++                    crate::protocols::is_cors_exempt(origin, &request.current_url())
+             } else {
+                 false
+             };
+@@ -681,6 +712,20 @@ pub async fn main_fetch(
+     // reborrow request to avoid double mutable borrow
+     let request = &mut fetch_params.request;
+ 
++    // Rasi: hand navigations to files (rather than pages) over to the embedder.
++    if matches!(
++        request.destination,
++        Destination::Document | Destination::IFrame
++    ) && let Some(name) = download_name(&response)
++    {
++        context
++            .request_interceptor
++            .lock()
++            .await
++            .notify_download(request, &name);
++        response = Response::network_error(NetworkError::LoadCancelled);
++    }
++
+     // Step 14. If response is not a network error and response is not a filtered response, then:
+     if !response.is_network_error() && response.internal_response.is_none() {
+         // Step 14.1 If request’s response tainting is "cors", then:
+diff --git a/components/net/protocols/mod.rs b/components/net/protocols/mod.rs
+index fbc2d68fa5..25268c7901 100644
+--- a/components/net/protocols/mod.rs
++++ b/components/net/protocols/mod.rs
+@@ -72,6 +72,19 @@ pub trait ProtocolHandler: Send + Sync {
+     }
+ }
+ 
++/// Rasi: decides whether pages of a custom scheme origin (serialized, first argument) may read a
++/// URL (second argument) without CORS, such as extensions with host permissions.
++pub static CORS_EXEMPTION: std::sync::OnceLock<fn(&str, &str) -> bool> = std::sync::OnceLock::new();
++
++pub(crate) fn is_cors_exempt(origin: &servo_url::ImmutableOrigin, url: &ServoUrl) -> bool {
++    match origin.scheme().map(|scheme| scheme.as_str()) {
++        None | Some("http" | "https" | "ws" | "wss" | "ftp") => false,
++        Some(_) => CORS_EXEMPTION
++            .get()
++            .is_some_and(|exempt| exempt(&origin.ascii_serialization(), url.as_str())),
++    }
++}
++
+ #[derive(Default)]
+ pub struct ProtocolRegistry {
+     pub(crate) handlers: FxHashMap<String, Box<dyn ProtocolHandler>>, // Maps scheme -> handler
+diff --git a/components/net/request_interceptor.rs b/components/net/request_interceptor.rs
+index 200720227f..912ca5163b 100644
+--- a/components/net/request_interceptor.rs
++++ b/components/net/request_interceptor.rs
+@@ -22,6 +22,37 @@ impl RequestInterceptor {
+         RequestInterceptor { embedder_proxy }
+     }
+ 
++    /// Rasi: tell the embedder that a navigation turned out to be a file. This reuses the
++    /// resource request message with a synthetic `rasi-unduh:` URL.
++    pub(crate) fn notify_download(&self, request: &Request, disposition: &str) {
++        let encode = |text: &str| -> String {
++            text.bytes().map(|byte| format!("%{byte:02X}")).collect()
++        };
++        let url = request.current_url();
++        let Ok(notice) = servo_url::ServoUrl::parse(&format!(
++            "rasi-unduh:?u={}&n={}",
++            encode(url.as_str()),
++            encode(disposition)
++        )) else {
++            return;
++        };
++        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
++        self.embedder_proxy
++            .send(NetToEmbedderMsg::WebResourceRequested(
++                request.target_webview_id,
++                WebResourceRequest {
++                    method: request.method.clone(),
++                    url: notice,
++                    headers: Default::default(),
++                    destination: request.destination,
++                    referrer_url: None,
++                    is_for_main_frame: false,
++                    is_redirect: false,
++                },
++                sender,
++            ));
++    }
++
+     pub(crate) async fn intercept_request(
+         &self,
+         request: &mut Request,
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index a6a4de53b5..34a060c3e0 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -5359,10 +5359,83 @@ impl Document {
+         self.name_map.get_all(cx.no_gc(), self.upcast(), name)
+     }
+ 
++    /// Rasi: Servo does not run Stylo's invalidation for `:has()`. Stylo does flag every element
++    /// that `:has()` was matched against, so restyle the flagged ancestors (and preceding
++    /// siblings) of everything that changed since the last reflow.
++    fn restyle_relative_selector_anchors(&self, no_gc: &NoGC) {
++        use selectors::matching::ElementSelectorFlags as Flags;
++
++        if !crate::dom::element::RELATIVE_SELECTORS_USED.load(std::sync::atomic::Ordering::Relaxed) {
++            return;
++        }
++
++        const ANCHOR: Flags = Flags::ANCHORS_RELATIVE_SELECTOR
++            .union(Flags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT);
++        const MAX_SIBLINGS: usize = 200;
++
++        let mut anchors: Vec<(DomRoot<Element>, bool)> = vec![];
++        {
++            let mut visited = std::collections::HashSet::new();
++            let mut check = |element: &Element| {
++                let flags = element.selector_flags_for_restyle();
++                if flags.intersects(ANCHOR) {
++                    anchors.push((
++                        DomRoot::from_ref(element),
++                        flags.contains(Flags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT),
++                    ));
++                }
++                flags
++            };
++            for (element, restyle) in self.pending_restyles.borrow().iter() {
++                // Changes of the `style` attribute alone (animations driven by script) are
++                // ignored: they are very common and practically never matter to `:has()`.
++                let relevant = !restyle.0.damage.is_empty() ||
++                    restyle.0.snapshot.as_ref().is_some_and(|snapshot| {
++                        snapshot.state.is_some() ||
++                            snapshot
++                                .changed_attrs
++                                .iter()
++                                .any(|name| **name != local_name!("style"))
++                    });
++                if !relevant {
++                    continue;
++                }
++                for node in element
++                    .upcast::<Node>()
++                    .inclusive_ancestors_unrooted(no_gc, ShadowIncluding::No)
++                {
++                    if !visited.insert(&**node as *const Node as usize) {
++                        break;
++                    }
++                    let Some(ancestor) = node.downcast::<Element>() else {
++                        continue;
++                    };
++                    let flags = check(ancestor);
++                    if flags.contains(Flags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING) {
++                        for sibling in node.preceding_siblings().take(MAX_SIBLINGS) {
++                            if let Some(sibling) = sibling.downcast::<Element>() {
++                                check(sibling);
++                            }
++                        }
++                    }
++                }
++            }
++        }
++
++        for (anchor, affects_others) in anchors {
++            let mut restyle = self.ensure_pending_restyle(&anchor);
++            restyle.hint.insert(RestyleHint::RESTYLE_SELF);
++            if affects_others {
++                restyle.hint.insert(RestyleHint::RESTYLE_DESCENDANTS);
++            }
++        }
++    }
++
+     pub(crate) fn drain_pending_restyles(
+         &self,
+         no_gc: &NoGC,
+     ) -> Vec<(TrustedNodeAddress, PendingRestyle)> {
++        self.restyle_relative_selector_anchors(no_gc);
+         self.pending_restyles
+             .borrow_mut()
+             .drain()
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index c5c7f2c026..9c737d2713 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -216,6 +216,10 @@ use crate::realms::enter_auto_realm;
+ // and when the element enters or leaves a browsing context container.
+ // https://html.spec.whatwg.org/multipage/#selector-focus
+ 
++/// Rasi: whether any element of this process was ever matched against `:has()`.
++pub(crate) static RELATIVE_SELECTORS_USED: std::sync::atomic::AtomicBool =
++    std::sync::atomic::AtomicBool::new(false);
++
+ /// <https://dom.spec.whatwg.org/#element>
+ #[dom_struct]
+ pub struct Element {
+@@ -3121,7 +3125,18 @@ impl Element {
+     }
+ 
+     #[inline]
++    /// Rasi: see `Document::restyle_relative_selector_anchors`.
++    pub(crate) fn selector_flags_for_restyle(&self) -> ElementSelectorFlags {
++        self.get_selector_flags()
++    }
++
+     fn insert_selector_flags(&self, flags: ElementSelectorFlags) {
++        if flags.intersects(
++            ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR
++                .union(ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT),
++        ) {
++            RELATIVE_SELECTORS_USED.store(true, Ordering::Relaxed);
++        }
+         self.selector_flags
+             .fetch_or(flags.bits(), Ordering::Relaxed);
+     }
+diff --git a/components/script/dom/window/location.rs b/components/script/dom/window/location.rs
+index 00ec02bbdc..f87ebc2edb 100644
+--- a/components/script/dom/window/location.rs
++++ b/components/script/dom/window/location.rs
+@@ -629,8 +629,11 @@ impl LocationMethods<crate::DomTypeHolder> for Location {
+         }
+         // Step 3. Assert: this's relevant Document's ancestor origins list is not null.
+         // Step 4. Otherwise, return this's relevant Document's ancestor origins list.
+-        Ok(document
+-            .ancestor_origins_list()
+-            .expect("Must always have ancestor origins initialized"))
++        // Rasi: user scripts can get here for documents (such as error pages) that never had the
++        // list initialized, so fall back to an empty list instead of panicking.
++        Ok(document.ancestor_origins_list().unwrap_or_else(|| {
++            self.empty_dom_string_list
++                .or_init(|| DOMStringList::new(cx, window.upcast(), vec![]))
++        }))
+     }
+ }
+diff --git a/components/url/origin.rs b/components/url/origin.rs
+index f07fdba9a7..2b7c694f8b 100644
+--- a/components/url/origin.rs
++++ b/components/url/origin.rs
+@@ -53,6 +53,11 @@ impl From<String> for Scheme {
+     }
+ }
+ 
++/// Rasi: the schemes of extension pages and of the browser's own pages.
++fn is_app_scheme(scheme: &str) -> bool {
++    matches!(scheme, "chrome-extension" | "rasi")
++}
++
+ /// The origin of an URL
+ #[derive(Clone, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
+ pub enum ImmutableOrigin {
+@@ -101,6 +106,18 @@ impl ImmutableOrigin {
+             return Self::new_opaque_for_file();
+         }
+ 
++        // Rasi: extension and internal pages have real (tuple) origins, so that they get
++        // storage, modules and same-origin checks of their own.
++        if is_app_scheme(url.scheme()) &&
++            let Some(host) = url.host_str()
++        {
++            return ImmutableOrigin::Tuple(
++                url.scheme().to_owned().into(),
++                Host::Domain(host.to_owned()),
++                0,
++            );
++        }
++
+         match url.origin() {
+             Origin::Opaque(_) => ImmutableOrigin::new_opaque(),
+             Origin::Tuple(scheme, host, port) => ImmutableOrigin::Tuple(scheme.into(), host, port),
+@@ -214,6 +231,10 @@ impl ImmutableOrigin {
+         }
+ 
+         if let ImmutableOrigin::Tuple(scheme, host, _) = self {
++            if is_app_scheme(scheme.as_str()) {
++                return true;
++            }
++
+             // 3. If origin’s scheme is either "https" or "wss", return "Potentially Trustworthy"
+             if *scheme == Scheme::Https || *scheme == Scheme::Wss {
+                 return true;
+@@ -248,6 +269,9 @@ impl ImmutableOrigin {
+     pub fn ascii_serialization(&self) -> Cow<'_, str> {
+         match self {
+             ImmutableOrigin::Opaque(_) => Cow::Borrowed("null"),
++            ImmutableOrigin::Tuple(scheme, host, _) if is_app_scheme(scheme.as_str()) => {
++                Cow::Owned(format!("{}://{host}", scheme.as_str()))
++            },
+             ImmutableOrigin::Tuple(..) => {
+                 Cow::Owned(self.clone().into_url_origin().ascii_serialization())
+             },
